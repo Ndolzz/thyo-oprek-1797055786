@@ -1,0 +1,133 @@
+name: Test macOS Oprek
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_os:
+        description: "Runner OS"
+        required: false
+        default: "macos-15"
+      remote_port:
+        description: "FRP Remote Port"
+        required: false
+        default: "41600"
+
+jobs:
+  test-macos:
+    runs-on: ${{ github.event.inputs.runner_os || 'macos-15' }}
+    timeout-minutes: 350
+    steps:
+      - name: Cek CPU, Metal GPU, & Uji Roblox
+        env:
+          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+        run: |
+          set -eo pipefail
+          ARCH=$(uname -m)
+          VNC_PASS="${VNC_PASSWORD:-Thyo1234}"
+          echo "::add-mask::$VNC_PASS"
+
+          echo "=== SYSTEM ==="
+          echo "macOS : $(sw_vers -productVersion) ($(sw_vers -buildVersion)) [$ARCH]"
+          echo "CPU   : $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo Apple Silicon) | Cores: $(sysctl -n hw.ncpu)"
+          echo "RAM   : $(( $(sysctl -n hw.memsize) / 1024 / 1024 / 1024 )) GB"
+
+          echo "=== METAL GPU ==="
+          swift -e '
+          import Metal
+          if let dev = MTLCreateSystemDefaultDevice() {
+              print("METAL_OK:", dev.name, "| headless:", dev.isHeadless, "| lowPower:", dev.isLowPower)
+          } else {
+              print("METAL_NONE: Tidak ada Metal device!")
+          }
+          ' 2>/dev/null || echo "Swift probe dilewati"
+          system_profiler SPDisplaysDataType 2>/dev/null | head -n 30 || true
+
+          echo "=== UNDUH & UJI ROBLOX ==="
+          RBX_VER=$(curl -fsSL "https://clientsettings.roblox.com/v2/client-version/MacPlayer" | python3 -c 'import sys,json; print(json.load(sys.stdin)["clientVersionUpload"])')
+          echo "Versi Roblox: $RBX_VER"
+          if [ "$ARCH" = "arm64" ]; then
+            DMG_URL="https://setup.rbxcdn.com/mac/arm64/${RBX_VER}-Roblox.dmg"
+          else
+            DMG_URL="https://setup.rbxcdn.com/mac/${RBX_VER}-Roblox.dmg"
+          fi
+          curl -fSL --retry 2 "$DMG_URL" -o /tmp/Roblox.dmg || curl -fSL --retry 2 "https://setup.rbxcdn.com/mac/${RBX_VER}-Roblox.dmg" -o /tmp/Roblox.dmg
+
+          mkdir -p /tmp/rbx_mnt
+          hdiutil attach /tmp/Roblox.dmg -nobrowse -quiet -mountpoint /tmp/rbx_mnt
+          sudo rm -rf /Applications/Roblox.app
+          APP_FOUND=$(find /tmp/rbx_mnt -maxdepth 2 -name "*.app" | head -n 1)
+          sudo cp -R "$APP_FOUND" /Applications/Roblox.app
+          hdiutil detach /tmp/rbx_mnt -quiet || true
+          rm -f /tmp/Roblox.dmg
+          sudo xattr -dr com.apple.quarantine /Applications/Roblox.app 2>/dev/null || true
+
+          sudo sysadminctl -addUser thyocloud -fullName thyocloud -password "$VNC_PASS" -admin || true
+          sudo createhomedir -c -u thyocloud >/dev/null 2>&1 || true
+
+          echo "=== LAUNCH TEST ROBLOX ==="
+          sudo -u thyocloud open -a /Applications/Roblox.app || true
+          sleep 10
+          if pgrep -if "Roblox" >/dev/null 2>&1; then
+            echo "✔ Roblox MASIH HIDUP setelah 10 detik!"
+            pgrep -lf "Roblox" || true
+          else
+            echo "✖ Roblox berhenti! Log crash:"
+            ls -lt /Users/thyocloud/Library/Logs/Roblox/ 2>/dev/null | head -n 10 || true
+            tail -n 50 /Users/thyocloud/Library/Logs/Roblox/*.log 2>/dev/null || true
+          fi
+
+      - name: Buka VNC + FRP (Jika Secret FRP Terisi)
+        env:
+          FRP_SERVER: ${{ secrets.FRP_SERVER }}
+          FRP_SERVER_PORT: ${{ secrets.FRP_SERVER_PORT }}
+          FRP_TOKEN: ${{ secrets.FRP_TOKEN }}
+          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+          REMOTE_PORT: ${{ github.event.inputs.remote_port }}
+        run: |
+          if [ -z "$FRP_SERVER" ] || [ -z "$FRP_TOKEN" ]; then
+            echo "Info: FRP_SERVER/FRP_TOKEN tidak diisi -> selesai setelah ambil log tes."
+            exit 0
+          fi
+          set -eo pipefail
+          VNC_USER="thyocloud"
+          VNC_PASS="${VNC_PASSWORD:-Thyo1234}"
+          echo "::add-mask::$VNC_PASS"
+          echo "::add-mask::$FRP_TOKEN"
+
+          TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
+          sudo sqlite3 "$TCC_DB" "
+            INSERT OR REPLACE INTO access
+              (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags)
+            VALUES
+              ('kTCCServiceScreenCapture', 'com.apple.screensharing.agent', 0, 2, 4, 1, 'UNUSED', 0),
+              ('kTCCServicePostEvent',     'com.apple.screensharing.agent', 0, 2, 4, 1, 'UNUSED', 0),
+              ('kTCCServiceScreenCapture', '/System/Library/CoreServices/RemoteManagement/screensharingd.bundle/Contents/Support/screensharingd', 1, 2, 4, 1, 'UNUSED', 0),
+              ('kTCCServicePostEvent',     '/System/Library/CoreServices/RemoteManagement/screensharingd.bundle/Contents/Support/screensharingd', 1, 2, 4, 1, 'UNUSED', 0);
+          " 2>/dev/null || true
+
+          ARD="/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart"
+          sudo "$ARD" -activate -configure -access -on -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw "$VNC_PASS" -restart -agent -privs -all || true
+          sudo "$ARD" -configure -allowAccessFor -allUsers -privs -all || true
+          sudo launchctl kickstart -k system/com.apple.screensharing 2>/dev/null || true
+          python3 -c "import ctypes; ctypes.CDLL('/System/Library/PrivateFrameworks/login.framework/Versions/A/login').SACSwitchToLoginWindow()" || true
+          sleep 3
+
+          FRP_ARCH="darwin_arm64"
+          [ "$(uname -m)" = "arm64" ] || FRP_ARCH="darwin_amd64"
+          curl -fsSL "https://github.com/fatedier/frp/releases/download/v0.61.1/frp_0.61.1_${FRP_ARCH}.tar.gz" -o /tmp/frp.tar.gz
+          tar -xzf /tmp/frp.tar.gz -C /tmp
+          cat <<EOF > /tmp/frpc.toml
+          serverAddr = "${FRP_SERVER}"
+          serverPort = ${FRP_SERVER_PORT:-7000}
+          [auth]
+          method = "token"
+          token = "${FRP_TOKEN}"
+          [[proxies]]
+          name = "macos_test"
+          type = "tcp"
+          localIP = "127.0.0.1"
+          localPort = 5900
+          remotePort = ${REMOTE_PORT:-41600}
+          EOF
+          echo "✔ VNC & FRP aktif di port ${REMOTE_PORT:-41600} (user: thyocloud)"
+          /tmp/frp_0.61.1_${FRP_ARCH}/frpc -c /tmp/frpc.toml
